@@ -31,6 +31,9 @@ use crate::{
     net::{addr::Destination, manager, socks5::Socks5Proxy},
 };
 
+#[cfg(feature = "fuzzing")]
+pub mod fuzz;
+
 const PROTOCOL_VERSION: ProtocolVersion = 70015;
 const MAX_LOCATOR_HASHES: usize = 101;
 const DOWNLOAD_BATCH_SIZE: usize = 16;
