@@ -1,0 +1,39 @@
+name: Fuzz
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+jobs:
+  block-download:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: nightly
+          # The action denies warnings by default, and any nightly can add new ones.
+          rustflags: ""
+          cache-workspaces: fuzz
+      - name: Install Bitcoin Kernel Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install build-essential cmake pkgconf python3 libboost-dev capnproto libcapnp-dev
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz@0.13.2 --locked
+      - name: Prepare Seed Corpus
+        run: |
+          mkdir -p fuzz/corpus/block_download
+          cp fuzz/seeds/block_download/* fuzz/corpus/block_download
+      - name: Fuzz
+        run: cargo +nightly fuzz run block_download -- -max_total_time=60
+      - name: Upload Artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
