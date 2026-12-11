@@ -44,6 +44,17 @@ pub struct DownloadState {
 }
 
 impl DownloadState {
+    fn fill_queue(&mut self, missing: Vec<BlockHash>) -> usize {
+        if !self.queue.is_empty() {
+            return 0;
+        }
+        self.queue = missing
+            .into_iter()
+            .filter(|hash| !self.received.contains(hash) && !self.in_flight.contains(hash))
+            .collect();
+        self.queue.len()
+    }
+
     fn pop_batch(&mut self, batch_size: usize) -> Vec<BlockHash> {
         let mut batch = Vec::with_capacity(batch_size);
         while batch.len() < batch_size {
@@ -154,6 +165,13 @@ pub struct AwaitingBlock {
     pub peer_inventory: HashSet<bitcoin::BlockHash>,
 }
 
+impl AwaitingBlock {
+    fn receive(&mut self, hash: BlockHash, download: &mut DownloadState) -> bool {
+        self.peer_inventory.remove(&hash);
+        download.receive(hash)
+    }
+}
+
 fn build_block_locators(tip: BlockTreeEntry<'_>) -> Vec<BlockHash> {
     let height = tip.height();
     assert!(height >= 0);
@@ -204,26 +222,18 @@ fn populate_download_queue(chainman: &ChainstateManager, download: &Mutex<Downlo
     }
     let fork_height = best_height - hashes.len() as i32;
     hashes.reverse();
-    let mut state = download.lock().unwrap();
-    if !state.queue.is_empty() {
-        return;
-    }
-    let queued: VecDeque<BlockHash> = hashes
-        .into_iter()
-        .filter(|hash| !state.received.contains(hash) && !state.in_flight.contains(hash))
-        .collect();
-    if queued.is_empty() {
+    let queued = download.lock().unwrap().fill_queue(hashes);
+    if queued == 0 {
         return;
     }
     info!(
         target: Category::NET,
         "Built download queue with {} blocks (heights {} to {}) forking at {}",
-        queued.len(),
+        queued,
         fork_height + 1,
         best_height,
         fork_point
     );
-    state.queue = queued;
 }
 
 fn create_getheaders_message(locator_hashes: Vec<bitcoin::BlockHash>) -> NetworkMessage {
@@ -387,9 +397,8 @@ pub fn process_message(
         PeerStateMachine::AwaitingBlock(mut block_state) => match event {
             NetworkMessage::Block(block) => {
                 let block_hash = block.block_hash();
-                block_state.peer_inventory.remove(&block_hash);
                 // Another peer may have delivered it already.
-                if node_state.download.lock().unwrap().receive(block_hash) {
+                if block_state.receive(block_hash, &mut node_state.download.lock().unwrap()) {
                     // Fails only after the processing thread stops.
                     let _ = node_state.block_tx.send(block.convert());
                 }
@@ -429,6 +438,12 @@ pub fn process_message(
 
 fn stalled(state: &PeerStateMachine, last_progress: Instant) -> bool {
     !matches!(state, PeerStateMachine::AwaitingInv) && last_progress.elapsed() > PEER_STALL_TIMEOUT
+}
+
+fn release_in_flight(state: &PeerStateMachine, download: &mut DownloadState) {
+    if let PeerStateMachine::AwaitingBlock(state) = state {
+        download.requeue_unreceived(&state.peer_inventory);
+    }
 }
 
 fn delivers_requested_block(state: &PeerStateMachine, msg: &NetworkMessage) -> bool {
@@ -492,12 +507,7 @@ impl BitcoinPeer {
     }
 
     pub fn release_in_flight(&self, download: &Mutex<DownloadState>) {
-        if let PeerStateMachine::AwaitingBlock(state) = &self.state_machine {
-            download
-                .lock()
-                .unwrap()
-                .requeue_unreceived(&state.peer_inventory);
-        }
+        release_in_flight(&self.state_machine, &mut download.lock().unwrap());
     }
 
     fn receive_message(&mut self) -> Result<NetworkMessage, p2p::net::Error> {
